@@ -1,0 +1,14 @@
+*.db
+*.sqlite
+*.sqlite3
+*-wal
+*-shm
+*.log
+.env*
+*.fpk
+*.sha256
+__pycache__/
+dist/
+data/
+backups/
+runtime-updates/
