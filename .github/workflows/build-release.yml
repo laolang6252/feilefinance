@@ -1,0 +1,85 @@
+name: Verify and package
+on:
+  push:
+    branches: ['**']
+    tags: ['v*']
+  pull_request:
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.16.0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: 3.12.10
+      - name: Syntax, API, gateway and update checks
+        run: |
+          set -euo pipefail
+          for file in app/server/*.js app/www/app.js; do node --check "$file"; done
+          for file in cmd/* build-fpk.sh; do bash -n "$file"; done
+          data="$(mktemp -d)"
+          node app/server/server.js --dev-user ci --data-dir "$data" --port 18097 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          for i in {1..30}; do
+            if curl -fsS http://127.0.0.1:18097/api/state -o /dev/null; then break; fi
+            sleep 1
+          done
+          python test-api.py
+          export FEILE_BASELINE="$(mktemp -d)"
+          git archive c83855e | tar -x -C "$FEILE_BASELINE"
+          bash "$FEILE_BASELINE/build-fpk.sh" "$FEILE_BASELINE/old.fpk"
+          python test-gateway.py
+          python test-update.py
+          python build-fpk.py
+          python test-fpk.py
+          python test-native-upgrade.py "$FEILE_BASELINE/old.fpk" "dist/feilefinance-$(node -p 'require("./app/server/runtime.json").version').fpk"
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            test "$GITHUB_REF_NAME" = "v$(node -p 'require("./app/server/runtime.json").version')"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: verified-fpk
+          path: dist/feilefinance-*.fpk*
+          if-no-files-found: error
+  release:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: verified-fpk
+          path: dist
+      - name: Publish verified assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          asset="feilefinance-$version.fpk"
+          (cd dist && sha256sum -c "$asset.sha256")
+          awk -v version="$version" '$0=="## "version {found=1; next} found && /^## / {exit} found {print}' CHANGELOG.md > "$RUNNER_TEMP/notes.md"
+          grep -q '[^[:space:]]' "$RUNNER_TEMP/notes.md"
+          gh release create "$GITHUB_REF_NAME" --verify-tag --draft --title "绯乐财务记账 V$version" --notes-file "$RUNNER_TEMP/notes.md" "dist/$asset" "dist/$asset.sha256"
+          gh release edit "$GITHUB_REF_NAME" --draft=false --latest
+          digest="$(cut -d' ' -f1 "dist/$asset.sha256")"
+          for i in {1..12}; do
+            if gh api "repos/$GITHUB_REPOSITORY/releases/latest" | jq -e --arg tag "$GITHUB_REF_NAME" --arg asset "$asset" --arg digest "sha256:$digest" '.tag_name == $tag and any(.assets[]; .name == $asset and .digest == $digest)'; then exit 0; fi
+            sleep 5
+          done
+          exit 1

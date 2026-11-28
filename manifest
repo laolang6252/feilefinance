@@ -1,5 +1,5 @@
 appname=feilefinance
-version=1.0.2
+version=1.0.3
 display_name=绯乐财务记账
 desc=<p>经营支出记账：自定义分类、辅料数量与单价、厂家货款、日历、报表与 MCP。</p><p>独立试装版，先以测试数据验证。</p>
 source=thirdparty

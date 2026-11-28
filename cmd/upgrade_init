@@ -1,3 +1,51 @@
 #!/bin/bash
-# Keep application data; no external actions.
-exit 0
+set -eu
+fail() {
+  printf '%s\n' "$1" > "${TRIM_TEMP_LOGFILE:-/dev/stderr}"
+  exit 1
+}
+node=""
+for candidate in /var/apps/nodejs_v22/target/bin/node /var/apps/nodejs/target/bin/node; do
+  if [ -x "$candidate" ]; then node="$candidate"; break; fi
+done
+if [ -z "$node" ]; then node="$(command -v node)" || fail '升级取消：缺少 Node.js'; fi
+umask 077
+"$node" - <<'JS' || fail '升级取消：升级前数据库备份失败，请检查数据位置、权限和剩余空间'
+const fs = require('node:fs');
+const path = require('node:path');
+const {randomUUID} = require('node:crypto');
+const {DatabaseSync} = require('node:sqlite');
+
+const dir = (process.env.TRIM_DATA_SHARE_PATHS || '').split(':').find(Boolean)
+  || (process.env.TRIM_PKGVAR && path.join(process.env.TRIM_PKGVAR, 'data'));
+if (!dir) throw Error('Missing data directory');
+
+const source = path.join(dir, 'feilefinance.db');
+if (!fs.statSync(source).isFile()) throw Error('Missing existing database');
+const targetDir = path.join(dir, 'update-backups');
+fs.mkdirSync(targetDir, {recursive: true, mode: 0o700});
+const target = path.join(targetDir, 'native-before-' + randomUUID() + '.db');
+const temp = target + '.tmp';
+try {
+  const db = new DatabaseSync(source, {readOnly: true});
+  try {
+    db.exec('PRAGMA busy_timeout=5000');
+    db.prepare('VACUUM INTO ?').run(temp);
+  } finally {
+    db.close();
+  }
+  const snapshot = new DatabaseSync(temp, {readOnly: true});
+  try {
+    if (snapshot.prepare('PRAGMA quick_check').get().quick_check !== 'ok') {
+      throw Error('Backup integrity check failed');
+    }
+  } finally {
+    snapshot.close();
+  }
+  const fd = fs.openSync(temp, 'r+');
+  try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+  fs.renameSync(temp, target);
+} finally {
+  fs.rmSync(temp, {force: true});
+}
+JS
